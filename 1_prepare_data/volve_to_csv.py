@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-Step 1: Convert Volve WITSML XML files to a single raw CSV.
+Step 1: Convert the Volve WITSML release to one raw CSV.
 
 Usage:
-    python 1_prepare_data/volve_to_csv.py
+    python 1_prepare_data/volve_to_csv.py --input "~/Downloads/WITSML Realtime drilling data"
 
-Reads:  data/volve/WITSML Realtime drilling data/
-Output: data/volve_raw.csv (all wells, 9 sensor columns + DATE_TIME + ACTC)
+Reads:  the unzipped "WITSML Realtime drilling data" folder
+        (default: data/volve/WITSML Realtime drilling data/)
+Output: data/volve_raw.csv: DATE_TIME, well_id, 9 sensor channels, ACTC; one row
+        per well and second, rows with all 9 channels only, sorted by well then time.
 """
 
+import argparse
 import csv
 import glob
 import os
+import sys
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -36,10 +40,8 @@ CHANNEL_MAP = {
 
 LABEL_CHANNEL = "ACTC"
 REQUIRED_MNEMONICS = set(CHANNEL_MAP.keys())
-# well_id is the source well directory name -- lets generate_labels.py split runs
-# strictly per-well (volve_raw.csv is sorted globally by DATE_TIME across 14 wells
-# whose recording periods overlap, so without well_id a "contiguous" run in the
-# global sort can silently interleave rows from two wells recording at the same time).
+# well_id is the well name (F-10, F-4, ...). Wells record at overlapping times,
+# so runs and windows must never cross a well_id change.
 OUTPUT_COLUMNS = ["DATE_TIME", "well_id", "BPOS", "DBTM", "FLWI", "HDTH", "HKLD", "ROP", "RPM", "SPPA", "WOB", "ACTC"]
 
 
@@ -124,78 +126,63 @@ def row_is_complete(row: dict) -> bool:
     return True
 
 
+def well_name(dir_name: str) -> str:
+    """'Norway-StatoilHydro-15_$47$_9-F-10' -> 'F-10'."""
+    return dir_name.rsplit("9-", 1)[-1]
+
+
 def main():
-    print("=" * 60)
-    print(" Step 1: Volve WITSML to Raw CSV")
-    print("=" * 60)
-    print()
+    ap = argparse.ArgumentParser(description="Convert the Volve WITSML release to one CSV.")
+    ap.add_argument("--input", default=VOLVE_DIR,
+                    help="unzipped 'WITSML Realtime drilling data' folder (default: %(default)s)")
+    ap.add_argument("--output", default=OUTPUT_FILE, help="default: %(default)s")
+    args = ap.parse_args()
+    args.input = os.path.expanduser(args.input)
+    if not os.path.isdir(args.input):
+        sys.exit(f"{args.input} not found. Download and unzip the WITSML release first (README §2).")
 
-    well_dirs = sorted(glob.glob(os.path.join(VOLVE_DIR, "*")))
-    well_dirs = [d for d in well_dirs if os.path.isdir(d)]
-    print(f"Found {len(well_dirs)} well directories")
-    print()
-
-    all_rows = []
+    well_dirs = sorted(d for d in glob.glob(os.path.join(args.input, "*")) if os.path.isdir(d))
+    print(f"Found {len(well_dirs)} well folders in {args.input}\n")
     t0 = time.time()
 
+    # Rows per well folder; timestamps deduplicated within each folder.
+    by_dir = {}
     for well_dir in well_dirs:
-        well_name = os.path.basename(well_dir)
-        log_files = sorted(glob.glob(os.path.join(well_dir, "**", "*.xml"), recursive=True))
-        log_files = [f for f in log_files if "/log/" in f]
-
-        if not log_files:
-            continue
-
-        well_rows = []
-        usable_files = 0
-
+        log_files = [f for f in sorted(glob.glob(os.path.join(well_dir, "**", "*.xml"), recursive=True))
+                     if "/log/" in f]
+        rows = {}
         for xml_path in log_files:
-            rows = parse_witsml_log(xml_path)
-            if rows:
-                well_rows.extend(rows)
-                usable_files += 1
+            for row in parse_witsml_log(xml_path):
+                if row_is_complete(row):
+                    rows.setdefault(row["DATE_TIME"], row)
+        if rows:
+            by_dir[os.path.basename(well_dir)] = rows
 
-        if not well_rows:
-            continue
+    # Some wells appear under two folder names (e.g. NA-NA-15_$47$_9-F-5 holds a
+    # partial copy of Norway-StatoilHydro-15_$47$_9-F-5). Merge them by well name;
+    # on a shared timestamp the larger folder's row wins.
+    wells = {}
+    for d in sorted(by_dir, key=lambda d: len(by_dir[d]), reverse=True):
+        merged = wells.setdefault(well_name(d), {})
+        before = len(merged)
+        for ts, row in by_dir[d].items():
+            merged.setdefault(ts, row)
+        print(f"  {d}: {len(by_dir[d]):,} complete rows -> {well_name(d)} (+{len(merged) - before:,} new)")
 
-        # Deduplicate by timestamp
-        seen_ts = set()
-        deduped = []
-        for row in well_rows:
-            ts = row["DATE_TIME"]
-            if ts not in seen_ts:
-                seen_ts.add(ts)
-                deduped.append(row)
+    all_rows = []
+    for w in sorted(wells):
+        for ts in sorted(wells[w]):
+            wells[w][ts]["well_id"] = w
+            all_rows.append(wells[w][ts])
+    print(f"\n  {len(wells)} wells, {len(all_rows):,} rows ({time.time() - t0:.0f} s)")
 
-        complete = [r for r in deduped if row_is_complete(r)]
-        # Stamp each row with the source well directory name so generate_labels.py
-        # can find runs strictly within a single well's recording.
-        for r in complete:
-            r["well_id"] = well_name
-        all_rows.extend(complete)
-
-        print(f"  {well_name}: {usable_files} files -> {len(complete):,} complete rows")
-
-    # Sort by timestamp
-    all_rows.sort(key=lambda r: r["DATE_TIME"])
-
-    print()
-    print(f"  Total: {len(all_rows):,} rows ({time.time() - t0:.1f}s)")
-    print()
-
-    # Write raw CSV
-    print(f"Writing {OUTPUT_FILE}...")
-    with open(OUTPUT_FILE, "w", newline="") as f:
+    with open(args.output, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=OUTPUT_COLUMNS)
         writer.writeheader()
         for row in all_rows:
             writer.writerow({col: row.get(col, "") for col in OUTPUT_COLUMNS})
-
-    size = os.path.getsize(OUTPUT_FILE)
-    size_str = f"{size / 1024**2:.0f} MB" if size < 1024**3 else f"{size / 1024**3:.2f} GB"
-    print(f"  {len(all_rows):,} rows, {size_str}")
-    print()
-    print("Done! Next step: python 1_prepare_data/generate_labels.py")
+    print(f"  wrote {args.output} ({os.path.getsize(args.output) / 1024**3:.2f} GB)")
+    print("\nNext: python 1_prepare_data/generate_labels.py")
 
 
 if __name__ == "__main__":
