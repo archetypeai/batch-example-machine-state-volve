@@ -1,58 +1,50 @@
 #!/usr/bin/env python3
 """
-Generate contiguous n-shot files, inference file, quick test, and optimizer
-slice from volve_raw.csv.
+Label volve_raw.csv with ACTC rig modes and split it by well.
 
 Usage:
     python 1_prepare_data/generate_labels.py
 
+Every well gets one role:
+
+    reference   F-10, F-4   training data: the head's fine-tuning files, the KNN
+                            n-shots and the z-score statistics come only from these
+    validation  F-9         for choosing settings (seed, window, training data)
+    test        the other 10, scored once with the chosen head
+
+No well has two roles, so the test score measures wells the classifier has never
+seen and that no choice was tuned on.
+
 Reads:
-    data/volve_raw.csv
+    data/volve_raw.csv               (from volve_to_csv.py)
 
-Output:
-    data/volve_raw_labeled.csv      - All ACTC-labeled rows (sorted by DATE_TIME)
-    data/volve_drilling.csv         - 2,000-row contiguous shot (longest drilling run)
-    data/volve_not_drilling.csv     - 2,000-row contiguous shot (longest not_drilling run)
-    data/volve_inference.csv        - Full labeled CSV minus the two shot row ranges
-    data/volve_quick_test_200.csv   - 200-row contiguous block (cheap pipeline sanity check)
-    data/volve_opt_slice.csv        - Class-balanced contiguous slice for the optimizer
-                                      (2,000 drilling + 2,000 not_drilling)
+Writes:
+    data/volve_raw_labeled.csv       All labeled rows of every well, sorted by well
+                                     then time, with well_id and label (ground truth)
+    data/volve_drilling.csv          2,000-row n-shot: longest drilling run in the reference wells
+    data/volve_not_drilling.csv      2,000-row n-shot: longest not-drilling run in the reference wells
+    data/volve_inference.csv         The 10 test wells, sorted by well then time
+    data/volve_validation.csv        The validation well (F-9)
+    data/volve_quick_test.csv        First 1,000-row stretch of the validation well with at
+                                     least 200 single-label windows of each class
+    data/volve_zscore_stats.json     The wells' roles, and the reference wells' per-channel mean/std
+    data/head/volve_head_{train,val}_<class>_<well>_<n>.csv
+                                     Fine-tuning data for the Omega head: per class and
+                                     reference well, 10,000 training rows and 2,000 rows the
+                                     fine-tune uses to pick its checkpoint, in pieces of at
+                                     most 1,000 rows spread over as many runs as possible.
+                                     One piece per file, so no window crosses a run.
 
-Key changes from earlier random-sample prep:
-  * Shots are 2,000 consecutive rows from a single time-AND-label contiguous
-    run, preserving the temporal structure the omega model relies on.
-    Previously, shots were `random.sample(drilling_rows, 2000)` etc -- rows
-    scattered across 7.3M rows spanning 750 days and 14 wells. Preflight
-    FAILed `timestamp_monotonic` on both shot files; the inference file
-    ended up with 4,000 random per-row holes which the sliding window
-    silently glues across.
-  * Inference excludes only the two shot row ranges -- two clean contiguous
-    holes instead of thousands of random per-row holes.
-  * Adds volve_opt_slice.csv (class-balanced contiguous slice) for the
-    96-combo grid search, mirroring the archetypeai-batch-examples-3w
-    @24cae3f opt_slice pattern. A single-class quick test gives the
-    optimizer no F1 signal; a class-balanced slice does.
+Sensor values are z-scored with the reference wells' statistics.
 
 ACTC label mapping:
     drilling:      ACTC in {1, 2}        (Drilling, Reaming)
     not_drilling:  ACTC in {3, 4, 8, 9}  (Off Bottom, In Slips, Trip In Slips, Shut In)
-    skipped:       ACTC in {-1, 0, 5, 19, 20, empty} (ambiguous/unknown)
+    skipped:       anything else (-1, 0, 5, 19, 20, empty)
 
-Run detection:
-    volve_raw.csv is sorted globally by DATE_TIME across 14 wells whose
-    recording periods overlap. We split class runs on:
-      - label change
-      - delta > 60s (well-boundary gap; median delta is 5s, p99.9 is 42s)
-      - delta < 1s (timestamp collision between wells)
-      - well_id change (if the volve_raw.csv has a well_id column)
-    well_id is emitted by the newer volve_to_csv.py. If volve_raw.csv was
-    produced by an older volve_to_csv.py without that column, we fall back
-    to delta-based splitting only (which still catches well-boundary gaps
-    but cannot detect the ~61K rows / 0.85% where two wells recorded at the
-    same instant). Re-run volve_to_csv.py to enable strict per-well splits.
+A run is a stretch of one well with one label and no gap over 60 s.
 """
 
-import argparse
 import csv
 import json
 import math
@@ -60,365 +52,211 @@ import os
 import sys
 import time
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
+DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 RAW_FILE = os.path.join(DATA_DIR, "volve_raw.csv")
-LABELED_FILE = os.path.join(DATA_DIR, "volve_raw_labeled.csv")
-ZSCORE_STATS_FILE = os.path.join(DATA_DIR, "volve_zscore_stats.json")
+
+REFERENCE_WELLS = ("F-10", "F-4")  # same held-out pair as newton-drilling-demo
+VALIDATION_WELLS = ("F-9",)
 
 DRILLING_CODES = {"1", "1.0", "2", "2.0"}
 NOT_DRILLING_CODES = {"3", "3.0", "4", "4.0", "8", "8.0", "9", "9.0"}
+CHANNELS = ["BPOS", "DBTM", "FLWI", "HDTH", "HKLD", "ROP", "RPM", "SPPA", "WOB"]
+SENSOR_COLUMNS = ["DATE_TIME"] + CHANNELS
+LABELED_COLUMNS = ["DATE_TIME", "well_id"] + CHANNELS + ["label"]
+CLASSES = ["drilling", "not_drilling"]
+WELL, TS, VALUES, LABEL = range(4)  # a row is (well_id, DATE_TIME, 9 channel floats, label)
 
-SENSOR_COLUMNS = ["DATE_TIME", "BPOS", "DBTM", "FLWI", "HDTH", "HKLD", "ROP", "RPM", "SPPA", "WOB"]
-# The 9 physical channels (excludes DATE_TIME). These get z-scored; DATE_TIME stays raw.
-SENSOR_NUMERIC_COLUMNS = ["BPOS", "DBTM", "FLWI", "HDTH", "HKLD", "ROP", "RPM", "SPPA", "WOB"]
-LABELED_COLUMNS = SENSOR_COLUMNS + ["label"]
-WELL_ID_COL = "well_id"  # optional; emitted by the newer volve_to_csv.py
-
-N_SHOT_PER_CLASS = 2000
-QUICK_TEST_SIZE = 200
-OPT_SLICE_PER_CLASS = 2000
-
-# Within-run timestamp delta limits (seconds). Splits runs when crossed.
-MAX_DELTA = 60   # p99.9 of deltas in volve_raw_labeled.csv is 42s; 60s is generous
-MIN_DELTA = 1    # delta == 0 means a duplicate-ts collision (two wells at same instant)
-
-CLASS_NAMES = ["drilling", "not_drilling"]
+N_SHOT = 2000
+QUICK_TEST = 1000
+WINDOW = 64  # the jobs' window (atai.WINDOW)
+MAX_GAP = 60  # seconds; larger gaps end a run
+HEAD_TRAIN_ROWS = 10_000  # per class and reference well
+HEAD_VAL_ROWS = 2_000     # per class and reference well
+HEAD_MIN_RUN = 500        # shorter runs give the head too few windows
+HEAD_PIECE = 1000         # at most this many rows from one run per file
 
 
-def fmt_size(nbytes):
-    if nbytes >= 1024 ** 3:
-        return f"{nbytes / 1024**3:.2f} GB"
-    if nbytes >= 1024 ** 2:
-        return f"{nbytes / 1024**2:.0f} MB"
-    return f"{nbytes / 1024:.0f} KB"
+def role(well_id: str) -> str:
+    if well_id in REFERENCE_WELLS:
+        return "reference"
+    return "validation" if well_id in VALIDATION_WELLS else "test"
 
 
-def label_for_actc(actc: str) -> str:
+def label_for(actc: str) -> str:
     actc = actc.strip()
     if actc in DRILLING_CODES:
         return "drilling"
     if actc in NOT_DRILLING_CODES:
         return "not_drilling"
-    return ""  # skipped
+    return ""
 
 
-def find_class_runs(rows: list, use_well_id: bool) -> dict:
-    """Return {class: [(start_idx, end_idx, length), ...]} sorted by length desc.
+def continues(a: tuple, b: tuple) -> bool:
+    """b directly follows a in the same well's recording."""
+    return a[WELL] == b[WELL] and 1 <= b[TS] - a[TS] <= MAX_GAP
 
-    Splits on: label change, delta > MAX_DELTA, delta < MIN_DELTA, or (if
-    use_well_id) a change in well_id. The well_id split is the strongest
-    safeguard: without it the global-by-DATE_TIME sort can silently interleave
-    rows from two wells whose recording periods overlap.
-    """
-    runs = {c: [] for c in CLASS_NAMES}
-    if not rows:
-        return runs
 
-    current_label = rows[0]["label"]
-    current_well = rows[0].get(WELL_ID_COL, "") if use_well_id else None
-    current_start = 0
-    prev_ts = int(rows[0]["DATE_TIME"])
-    n = len(rows)
-
-    for i in range(1, n):
-        ts = int(rows[i]["DATE_TIME"])
-        label = rows[i]["label"]
-        well = rows[i].get(WELL_ID_COL, "") if use_well_id else None
-        delta = ts - prev_ts
-        split = (
-            label != current_label
-            or delta > MAX_DELTA
-            or delta < MIN_DELTA
-            or (use_well_id and well != current_well)
-        )
-        if split:
-            length = i - current_start
-            if current_label in runs:
-                runs[current_label].append((current_start, i, length))
-            current_label = label
-            current_well = well
-            current_start = i
-        prev_ts = ts
-
-    # final
-    length = n - current_start
-    if current_label in runs:
-        runs[current_label].append((current_start, n, length))
-
-    for cls in runs:
-        runs[cls].sort(key=lambda r: r[2], reverse=True)
+def class_runs(rows: list) -> dict:
+    """{class: [(start, end), ...]} longest first. rows are sorted by well, then time."""
+    runs = {c: [] for c in CLASSES}
+    start = 0
+    for i in range(1, len(rows) + 1):
+        if i < len(rows) and rows[i][LABEL] == rows[i - 1][LABEL] and continues(rows[i - 1], rows[i]):
+            continue
+        runs[rows[start][LABEL]].append((start, i))
+        start = i
+    for c in CLASSES:
+        runs[c].sort(key=lambda r: r[1] - r[0], reverse=True)
     return runs
 
 
-def compute_zscore_stats(rows: list) -> tuple:
-    """Compute global per-channel mean and std across all labeled rows.
+def head_split(ref: list, runs: dict) -> dict:
+    """{(split, class, well): [(start, end), ...]} for the head's training and validation files.
 
-    Returns (means, stds) as dicts keyed by column name. Standard deviations
-    < 1e-12 are clamped to 1.0 to avoid division-by-zero on constant columns.
+    Every run of at least HEAD_MIN_RUN rows is cut into pieces of at most HEAD_PIECE rows.
+    Pieces are taken round-robin: the first piece of every run (longest run first), then
+    the second piece of every run, and so on. Training takes pieces until HEAD_TRAIN_ROWS,
+    validation the next ones until HEAD_VAL_ROWS. So both draw from as many runs as
+    possible, and validation mostly from runs training didn't use.
     """
-    sums = {c: 0.0 for c in SENSOR_NUMERIC_COLUMNS}
-    sumsq = {c: 0.0 for c in SENSOR_NUMERIC_COLUMNS}
-    counts = {c: 0 for c in SENSOR_NUMERIC_COLUMNS}
-    for row in rows:
-        for c in SENSOR_NUMERIC_COLUMNS:
-            v = row.get(c, "")
-            if v == "" or v is None:
-                continue
-            try:
-                x = float(v)
-            except ValueError:
-                continue
-            if math.isnan(x):
-                continue
-            sums[c] += x
-            sumsq[c] += x * x
-            counts[c] += 1
-    means = {}
-    stds = {}
-    for c in SENSOR_NUMERIC_COLUMNS:
-        n = counts[c]
-        if n == 0:
-            means[c] = 0.0
-            stds[c] = 1.0
-            continue
-        m = sums[c] / n
-        var = max(0.0, sumsq[c] / n - m * m)
-        s = math.sqrt(var)
-        means[c] = m
-        stds[c] = s if s >= 1e-12 else 1.0
+    out = {}
+    for c in CLASSES:
+        for well in REFERENCE_WELLS:
+            mine = [(s, e) for s, e in runs[c] if ref[s][WELL] == well and e - s >= HEAD_MIN_RUN]
+            pieces, k = [], 0
+            while True:
+                layer = [(s + k * HEAD_PIECE, min(e, s + (k + 1) * HEAD_PIECE)) for s, e in mine]
+                layer = [(a, b) for a, b in layer if b - a >= HEAD_MIN_RUN]
+                if not layer:
+                    break
+                pieces += layer
+                k += 1
+            train, val = [], []
+            for piece in pieces:
+                if sum(e - s for s, e in train) < HEAD_TRAIN_ROWS:
+                    train.append(piece)
+                elif sum(e - s for s, e in val) < HEAD_VAL_ROWS:
+                    val.append(piece)
+            out[("train", c, well)], out[("val", c, well)] = train, val
+    return out
+
+
+def mixed_stretch(rows: list, n: int, window: int, min_windows: int) -> int:
+    """Start of the first n-row stretch of one recording holding at least min_windows
+    single-label windows of each class (the windows an evaluation can score)."""
+    size = len(rows)
+    brk = [0] * size   # 1 where row i doesn't continue row i-1
+    chg = [0] * size   # 1 where row i breaks or changes label
+    for i in range(1, size):
+        brk[i] = 0 if continues(rows[i - 1], rows[i]) else 1
+        chg[i] = 1 if brk[i] or rows[i][LABEL] != rows[i - 1][LABEL] else 0
+    pb, pc = [0] * (size + 1), [0] * (size + 1)
+    for i in range(size):
+        pb[i + 1], pc[i + 1] = pb[i] + brk[i], pc[i] + chg[i]
+    # pd[j] / pn[j]: single-label drilling / not-drilling windows starting before row j
+    pd, pn = [0] * (size + 1), [0] * (size + 1)
+    for j in range(size):
+        ok = j + window <= size and pc[j + window] - pc[j + 1] == 0
+        pd[j + 1] = pd[j] + (ok and rows[j][LABEL] == "drilling")
+        pn[j + 1] = pn[j] + (ok and rows[j][LABEL] == "not_drilling")
+    for s in range(0, size - n + 1):
+        if pb[s + n] - pb[s + 1] == 0:
+            last = s + n - window + 1
+            if pd[last] - pd[s] >= min_windows and pn[last] - pn[s] >= min_windows:
+                return s
+    sys.exit(f"No {n}-row stretch with {min_windows} windows of each class.")
+
+
+def zscore_stats(rows: list) -> tuple:
+    means, stds = {}, {}
+    for k, c in enumerate(CHANNELS):
+        xs = [r[VALUES][k] for r in rows]
+        m = sum(xs) / len(xs)
+        s = math.sqrt(max(0.0, sum(x * x for x in xs) / len(xs) - m * m))
+        means[c], stds[c] = m, (s if s >= 1e-12 else 1.0)
     return means, stds
 
 
-def write_csv(path: str, rows: list, fields: list, means: dict = None, stds: dict = None):
-    """Write rows to a CSV. If means/stds are provided, z-score the
-    SENSOR_NUMERIC_COLUMNS in-place per row using `(x - mean) / std`.
-    DATE_TIME, label, and any other non-numeric columns pass through.
-    """
-    zscore = means is not None and stds is not None
+def write_csv(path: str, rows: list, means: dict, stds: dict, labeled: bool = False, quiet: bool = False) -> None:
+    """DATE_TIME + 9 z-scored channels; labeled files also carry well_id and label."""
     with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
-        writer.writeheader()
-        for row in rows:
-            out = {}
-            for col in fields:
-                v = row.get(col, "")
-                if zscore and col in SENSOR_NUMERIC_COLUMNS and v != "" and v is not None:
-                    try:
-                        x = float(v)
-                        out[col] = f"{(x - means[col]) / stds[col]:.6f}"
-                        continue
-                    except ValueError:
-                        pass
-                out[col] = v
-            writer.writerow(out)
+        w = csv.writer(f)
+        w.writerow(LABELED_COLUMNS if labeled else SENSOR_COLUMNS)
+        for r in rows:
+            z = [f"{(v - means[c]) / stds[c]:.6f}" for c, v in zip(CHANNELS, r[VALUES])]
+            w.writerow([r[TS], r[WELL], *z, r[LABEL]] if labeled else [r[TS], *z])
+    if not quiet:
+        print(f"  {os.path.basename(path):<28} {len(rows):>10,} rows  {os.path.getsize(path) / 1024**2:>8.1f} MB")
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description=(
-            "Generate contiguous n-shot, inference, quick-test, and opt-slice "
-            "files for the Volve drilling dataset. Z-scoring is applied by "
-            "default; pass --no-zscore to skip it (recommended when running on "
-            "the fine-tuned omega_1_3_surface encoder, whose training "
-            "distribution matched raw drilling-sensor scales — see README)."
-        )
-    )
-    parser.add_argument(
-        "--no-zscore",
-        dest="zscore",
-        action="store_false",
-        help="Skip global per-channel z-scoring. Output CSVs keep raw sensor "
-             "values; volve_zscore_stats.json is not written.",
-    )
-    parser.set_defaults(zscore=True)
-    args = parser.parse_args()
-
-    print("=" * 60)
-    print(" Generate Contiguous N-Shot, Inference, Quick Test, and Opt-Slice (Volve)")
-    print("=" * 60)
-    print()
-
+def main() -> None:
     if not os.path.exists(RAW_FILE):
-        print(f"  ERROR: {RAW_FILE} not found.")
-        print(f"  Run 'python 1_prepare_data/volve_to_csv.py' first.")
-        sys.exit(1)
+        sys.exit(f"{RAW_FILE} not found. Run python 1_prepare_data/volve_to_csv.py first.")
 
-    # --- Stage 1: read + label + sort ---------------------------------------
-    print("[1/5] Reading volve_raw.csv and assigning labels...")
     t0 = time.time()
-
-    labeled = []
-    total = skipped = 0
-    has_well_id = False
+    rows, skipped = [], 0
     with open(RAW_FILE) as f:
         reader = csv.DictReader(f)
-        has_well_id = WELL_ID_COL in (reader.fieldnames or [])
-        for row in reader:
-            total += 1
-            label = label_for_actc(row.get("ACTC", ""))
-            if not label:
+        if "well_id" not in (reader.fieldnames or []):
+            sys.exit("volve_raw.csv has no well_id column. Rerun python 1_prepare_data/volve_to_csv.py.")
+        for r in reader:
+            label = label_for(r.get("ACTC", ""))
+            if label:
+                rows.append((r["well_id"], int(r["DATE_TIME"]), tuple(float(r[c]) for c in CHANNELS), label))
+            else:
                 skipped += 1
-                continue
-            row["label"] = label
-            labeled.append(row)
-            if total % 1_000_000 == 0:
-                print(f"    Read {total:,} rows...")
+    rows.sort(key=lambda r: (r[WELL], r[TS]))
+    print(f"Labeled {len(rows):,} rows, skipped {skipped:,} with no usable ACTC ({time.time() - t0:.0f} s)\n")
 
-    labeled.sort(key=lambda r: int(r["DATE_TIME"]))
-    print(f"      well_id column: {'PRESENT (per-well run detection enabled)' if has_well_id else 'MISSING (falling back to delta-based run detection; re-run volve_to_csv.py to get strict per-well splits)'}")
-    counts = {c: 0 for c in CLASS_NAMES}
-    for r in labeled:
-        counts[r["label"]] += 1
-    print(f"  Total: {total:,}  Labeled: {len(labeled):,}  Skipped: {skipped:,}")
-    for c in CLASS_NAMES:
-        print(f"    {c}: {counts[c]:,} ({100 * counts[c] / len(labeled):.1f}% of labeled)")
-    print(f"  ({time.time() - t0:.1f}s)")
+    counts = {}
+    for r in rows:
+        counts.setdefault(r[WELL], {c: 0 for c in CLASSES})[r[LABEL]] += 1
+    print(f"{'well':<10} {'role':<10} {'drilling':>10} {'not_drilling':>13}")
+    order = ("reference", "validation", "test")
+    for w in sorted(counts, key=lambda w: (order.index(role(w)), w)):
+        print(f"{w:<10} {role(w):<10} "
+              f"{counts[w]['drilling']:>10,} {counts[w]['not_drilling']:>13,}")
     print()
 
-    # --- Stage 1b: (optionally) compute global z-score stats ----------------
-    if args.zscore:
-        print("      Computing per-channel z-score stats over labeled rows...")
-        t0 = time.time()
-        means, stds = compute_zscore_stats(labeled)
-        stats_doc = {
-            "n_rows": len(labeled),
-            "columns": SENSOR_NUMERIC_COLUMNS,
-            "mean": {c: means[c] for c in SENSOR_NUMERIC_COLUMNS},
-            "std": {c: stds[c] for c in SENSOR_NUMERIC_COLUMNS},
-        }
-        with open(ZSCORE_STATS_FILE, "w") as f:
-            json.dump(stats_doc, f, indent=2)
-        print(f"      stats written to {os.path.basename(ZSCORE_STATS_FILE)}  ({time.time() - t0:.1f}s)")
-        for c in SENSOR_NUMERIC_COLUMNS:
-            print(f"        {c:<6} mean={means[c]:>14.3f}  std={stds[c]:>14.3f}")
-        print()
-        label_suffix = " (z-scored)"
-    else:
-        means, stds = None, None
-        print("      --no-zscore: skipping z-score computation; output CSVs will contain raw values")
-        # Remove any stale stats file so consumers don't think the data is z-scored.
-        if os.path.exists(ZSCORE_STATS_FILE):
-            os.remove(ZSCORE_STATS_FILE)
-            print(f"      removed stale {os.path.basename(ZSCORE_STATS_FILE)}")
-        print()
-        label_suffix = " (raw values)"
+    ref = [r for r in rows if role(r[WELL]) == "reference"]
+    val = [r for r in rows if role(r[WELL]) == "validation"]
+    test = [r for r in rows if role(r[WELL]) == "test"]
+    if not ref:
+        sys.exit(f"No rows from the reference wells {REFERENCE_WELLS}.")
 
-    # Write the labeled CSV (sensor columns + label, sorted by DATE_TIME)
-    print(f"      Writing volve_raw_labeled.csv{label_suffix}...")
-    t0 = time.time()
-    write_csv(LABELED_FILE, labeled, LABELED_COLUMNS, means=means, stds=stds)
-    print(f"      {len(labeled):,} rows  {fmt_size(os.path.getsize(LABELED_FILE))}  "
-          f"({time.time() - t0:.1f}s)")
-    print()
+    means, stds = zscore_stats(ref)
+    with open(os.path.join(DATA_DIR, "volve_zscore_stats.json"), "w") as f:
+        json.dump({"reference_wells": list(REFERENCE_WELLS), "validation_wells": list(VALIDATION_WELLS),
+                   "test_wells": sorted({r[WELL] for r in test}), "n_rows": len(ref),
+                   "mean": means, "std": stds}, f, indent=2)
 
-    # --- Stage 2: find class runs --------------------------------------------
-    split_criteria = ("delta <= 60s, label-contiguous"
-                      + (", well_id-contiguous" if has_well_id else ""))
-    print(f"[2/5] Finding class runs ({split_criteria})...")
-    t0 = time.time()
-    runs = find_class_runs(labeled, use_well_id=has_well_id)
-    for cls in CLASS_NAMES:
-        top = runs[cls][:3]
-        print(f"      {cls}: {len(runs[cls]):,} runs, top 3 lengths = "
-              f"{[r[2] for r in top]}")
-    print(f"  ({time.time() - t0:.1f}s)")
+    runs = class_runs(ref)
+    for c in CLASSES:
+        if not runs[c] or runs[c][0][1] - runs[c][0][0] < N_SHOT:
+            sys.exit(f"Reference wells have no {c} run of {N_SHOT} rows.")
 
-    # Sanity allocation: need at least 3 runs per class long enough for
-    # shot (2000) + opt_slice (2000) + quick_test (200).
-    for cls in CLASS_NAMES:
-        if len(runs[cls]) < 3:
-            print(f"  ERROR: {cls} has only {len(runs[cls])} runs, need >= 3")
-            sys.exit(1)
-        if runs[cls][0][2] < N_SHOT_PER_CLASS:
-            print(f"  ERROR: longest {cls} run is {runs[cls][0][2]} rows, "
-                  f"need {N_SHOT_PER_CLASS} for shot")
-            sys.exit(1)
-        if runs[cls][1][2] < OPT_SLICE_PER_CLASS:
-            print(f"  ERROR: 2nd-longest {cls} run is {runs[cls][1][2]} rows, "
-                  f"need {OPT_SLICE_PER_CLASS} for opt_slice")
-            sys.exit(1)
-        if runs[cls][2][2] < QUICK_TEST_SIZE:
-            print(f"  ERROR: 3rd-longest {cls} run is {runs[cls][2][2]} rows, "
-                  f"need {QUICK_TEST_SIZE} for quick test")
-            sys.exit(1)
-    print()
+    print("Writing (sensor values z-scored with the reference wells' statistics):")
+    write_csv(os.path.join(DATA_DIR, "volve_raw_labeled.csv"), rows, means, stds, labeled=True)
+    for c in CLASSES:
+        s, _ = runs[c][0]
+        write_csv(os.path.join(DATA_DIR, f"volve_{c}.csv"), ref[s:s + N_SHOT], means, stds)
+    write_csv(os.path.join(DATA_DIR, "volve_inference.csv"), test, means, stds)
+    write_csv(os.path.join(DATA_DIR, "volve_validation.csv"), val, means, stds)
+    q = mixed_stretch(val, QUICK_TEST, WINDOW, min_windows=200)
+    write_csv(os.path.join(DATA_DIR, "volve_quick_test.csv"), val[q:q + QUICK_TEST], means, stds)
 
-    # --- Stage 3: shots ------------------------------------------------------
-    print(f"[3/5] Writing contiguous shots ({N_SHOT_PER_CLASS} rows each)...")
-    t0 = time.time()
+    head_dir = os.path.join(DATA_DIR, "head")
+    os.makedirs(head_dir, exist_ok=True)
+    for old in os.listdir(head_dir):
+        if old.startswith("volve_head_") and old.endswith(".csv"):
+            os.remove(os.path.join(head_dir, old))
+    print("\nHead fine-tuning files (data/head/):")
+    for (split, c, well), spans in head_split(ref, runs).items():
+        for n, (s, e) in enumerate(spans):
+            write_csv(os.path.join(head_dir, f"volve_head_{split}_{c}_{well}_{n}.csv"), ref[s:e], means, stds, quiet=True)
+        print(f"  {split:<5} {c:<12} {well:<5} {sum(e - s for s, e in spans):>6,} rows in {len(spans)} files")
 
-    shot_ranges = {}
-    for cls in CLASS_NAMES:
-        run = runs[cls][0]  # longest
-        s = run[0]
-        e = s + N_SHOT_PER_CLASS
-        shot_ranges[cls] = (s, e)
-        path = os.path.join(DATA_DIR, f"volve_{cls}.csv")
-        write_csv(path, labeled[s:e], SENSOR_COLUMNS, means=means, stds=stds)
-        print(f"  volve_{cls}.csv{' ' * (24 - len(cls))} {N_SHOT_PER_CLASS:>6} rows  "
-              f"src=longest {cls} run (idx [{s},{e})){label_suffix}")
-    print(f"  ({time.time() - t0:.1f}s)")
-    print()
-
-    # --- Stage 4: inference (labeled minus shot ranges) ----------------------
-    print("[4/5] Writing volve_inference.csv (labeled minus shot ranges)...")
-    t0 = time.time()
-
-    excluded_idx = set()
-    for cls, (s, e) in shot_ranges.items():
-        excluded_idx.update(range(s, e))
-
-    inference_path = os.path.join(DATA_DIR, "volve_inference.csv")
-    inference_rows = [r for i, r in enumerate(labeled) if i not in excluded_idx]
-    write_csv(inference_path, inference_rows, SENSOR_COLUMNS, means=means, stds=stds)
-    print(f"  volve_inference.csv  {len(inference_rows):,} rows  "
-          f"(excluded {len(labeled) - len(inference_rows):,} shot rows)  "
-          f"{fmt_size(os.path.getsize(inference_path))}{label_suffix}  ({time.time() - t0:.1f}s)")
-    print()
-
-    # --- Stage 5: quick test + opt_slice -------------------------------------
-    print(f"[5/5] Writing volve_quick_test_200.csv and volve_opt_slice.csv...")
-    t0 = time.time()
-
-    # quick_test: 200 contiguous rows from the 3rd-longest drilling run
-    qt_run = runs["drilling"][2]
-    qt_s = qt_run[0]
-    qt_e = qt_s + QUICK_TEST_SIZE
-    qt_path = os.path.join(DATA_DIR, "volve_quick_test_200.csv")
-    write_csv(qt_path, labeled[qt_s:qt_e], SENSOR_COLUMNS, means=means, stds=stds)
-    print(f"  volve_quick_test_200.csv  {QUICK_TEST_SIZE} rows  "
-          f"(from 3rd-longest drilling run, idx [{qt_s},{qt_e}))")
-
-    # opt_slice: 2,000 from 2nd-longest drilling + 2,000 from 2nd-longest not_drilling
-    opt_drill = runs["drilling"][1]
-    opt_nd = runs["not_drilling"][1]
-    opt_drill_part = labeled[opt_drill[0]:opt_drill[0] + OPT_SLICE_PER_CLASS]
-    opt_nd_part = labeled[opt_nd[0]:opt_nd[0] + OPT_SLICE_PER_CLASS]
-    opt_path = os.path.join(DATA_DIR, "volve_opt_slice.csv")
-    write_csv(opt_path, opt_drill_part + opt_nd_part, SENSOR_COLUMNS, means=means, stds=stds)
-    print(f"  volve_opt_slice.csv       {2 * OPT_SLICE_PER_CLASS:,} rows  "
-          f"({OPT_SLICE_PER_CLASS} drilling from 2nd-longest drilling run, "
-          f"{OPT_SLICE_PER_CLASS} not_drilling from 2nd-longest not_drilling run)")
-    print(f"  ({time.time() - t0:.1f}s)")
-    print()
-
-    # --- Summary -------------------------------------------------------------
-    print("=" * 60)
-    print(" Summary")
-    print("=" * 60)
-    print(f"  volve_raw_labeled.csv     {len(labeled):>10,} rows  (ground truth for evaluation)")
-    print(f"  volve_drilling.csv        {N_SHOT_PER_CLASS:>10,} rows  (contiguous; longest drilling run)")
-    print(f"  volve_not_drilling.csv    {N_SHOT_PER_CLASS:>10,} rows  (contiguous; longest not_drilling run)")
-    print(f"  volve_inference.csv       {len(inference_rows):>10,} rows  "
-          f"(full labeled CSV minus shot ranges)")
-    print(f"  volve_quick_test_200.csv  {QUICK_TEST_SIZE:>10,} rows  "
-          f"(contiguous from 3rd-longest drilling run)")
-    print(f"  volve_opt_slice.csv       {2 * OPT_SLICE_PER_CLASS:>10,} rows  "
-          f"(class-balanced contiguous slice)")
-    print()
-    print("Done! Next steps:")
-    print("  python 1_prepare_data/convert_to_activity_detection_jsonl.py data/volve_inference.csv data/volve_activity_200.jsonl --max-rows 200")
-    print("  python 2_upload/upload_multipart.py data/volve_inference.csv")
+    print("\nNext: python 2_upload/upload_files.py")
 
 
 if __name__ == "__main__":
