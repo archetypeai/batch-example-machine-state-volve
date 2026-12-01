@@ -230,4 +230,4 @@ The drilling sensor data is from the **Equinor Volve Data Village**, released un
 
 ## License
 
-Apache 2.0
+The code is licensed under [Apache 2.0](LICENSE). The Volve data keeps its own license; see [Data attribution](#data-attribution).
