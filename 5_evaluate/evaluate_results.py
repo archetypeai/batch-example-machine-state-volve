@@ -5,6 +5,7 @@ Score a Machine State job's predictions against the ACTC ground truth.
     python 5_evaluate/evaluate_results.py                          # quick test, head
     python 5_evaluate/evaluate_results.py --input validation       # validation well F-9
     python 5_evaluate/evaluate_results.py --input test             # the 10 test wells
+    python 5_evaluate/evaluate_results.py --tag s1 [--input ...]   # the head saved with --tag s1
     python 5_evaluate/evaluate_results.py --knn                    # the KNN baseline run
     python 5_evaluate/evaluate_results.py --compare [--input ...]  # head vs KNN side by side
     python 5_evaluate/evaluate_results.py --job job_... [--input ...]
@@ -116,23 +117,25 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Score Machine State predictions against ACTC labels.")
     ap.add_argument("--input", choices=INPUTS, default="quick", help="which run to score (default: quick)")
     ap.add_argument("--knn", action="store_true", help="the KNN baseline run (default: head)")
+    ap.add_argument("--tag", default="", help="the head saved by 3_fine_tune --tag NAME")
     ap.add_argument("--compare", action="store_true", help="score the head and KNN runs side by side")
     ap.add_argument("--job", help="score this job id instead of the saved one")
     ap.add_argument("--window", type=int, help="the job's window (default: the saved one)")
     ap.add_argument("--step", type=int, help="the job's step (default: the saved one)")
     args = ap.parse_args()
 
-    run = args.input
-    classifiers = ["head", "knn"] if args.compare else ["knn" if args.knn else "head"]
+    run, suffix = args.input, f"_{args.tag}" if args.tag else ""
+    head = "head" + suffix
+    classifiers = [head, "knn"] if args.compare else ["knn" if args.knn else head]
     for c in classifiers:
         job_id = args.job or atai.read_state(f"{run}_{c}_job_id.txt")
         if not job_id:
             sys.exit(f"No saved {run} {c} job. Run 4_batch_job/create_machine_state_job.py"
-                     f" --input {run}{' --knn' if c == 'knn' else ''} first.")
+                     f" --input {run}{' --knn' if c == 'knn' else ' --tag ' + args.tag if args.tag else ''} first.")
         step = args.step or int(atai.read_state(f"{run}_{c}_step.txt") or 1)
-        window = args.window or (int(atai.read_state("finetune_window.txt") or atai.WINDOW)
-                                 if c == "head" else atai.WINDOW)
-        report(f"{'Fine-tuned head' if c == 'head' else 'KNN baseline'} ({run}, {job_id})",
+        window = args.window or (int(atai.read_state(f"finetune_window{suffix}.txt") or atai.WINDOW)
+                                 if c == head else atai.WINDOW)
+        report(f"{'Fine-tuned head' if c == head else 'KNN baseline'} ({run}, {job_id})",
                evaluate(job_id, run, step, window))
 
 

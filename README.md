@@ -39,15 +39,15 @@ source myenv/bin/activate
 pip install requests
 ```
 
-`.env` holds `ATAI_API_KEY` and `ATAI_API_ENDPOINT` (`https://platform.u1.archetypeai.app` by default). Variables already set in your shell take precedence over `.env`.
+`.env` holds `ATAI_API_KEY` and `ATAI_API_ENDPOINT` (`.env.example` points at production, `https://platform.u1.archetypeai.app`). A variable already exported in your shell takes precedence over `.env`, and the scripts warn when that happens.
 
-Every script that waits on the platform takes `--background [LOG]`: it keeps running after you close the terminal (and keeps a Mac awake) and writes to the log under `outputs/logs/`.
+The upload, fine-tune and batch job scripts take `--background [LOG]`: the script keeps running after you close the terminal, keeps a Mac awake, and writes to a log under `outputs/logs/`.
 
 ## 2. Dataset
 
 The [Equinor Volve Data Village](https://www.equinor.com/energy/volve-data-sharing) is real-time drilling data from the Volve field, released by Equinor under a modified CC BY 4.0 license (free for commercial use, must not be resold, must attribute Equinor).
 
-A rig spends much of its time not drilling: tripping pipe in and out, making connections, circulating mud, or shut in. Telling drilling from everything else is the base for measuring productive time, spotting unexpected state changes, and automated drilling advisors.
+A rig spends much of its time not drilling: tripping pipe in and out, making connections, circulating mud, or shut in. Telling drilling from everything else is the starting point for measuring productive time, spotting unexpected state changes, and building automated drilling advisors.
 
 | Column | Description | Unit |
 |---|---|---|
@@ -97,13 +97,13 @@ Every channel is z-scored with the reference wells' mean and std (`volve_zscore_
 |---|---:|---|
 | `head/volve_head_train_<class>_<well>_<n>.csv` | 40 × 1,000 | Head training data: 10K rows per class and reference well |
 | `head/volve_head_val_<class>_<well>_<n>.csv` | 8 × 1,000 | The fine-tune's own validation data, from the same wells |
-| `volve_drilling.csv`, `volve_not_drilling.csv` | 2,000 each | N-shot files; the job requires them even with a head (see Step 4) |
+| `volve_drilling.csv`, `volve_not_drilling.csv` | 2,000 each | N-shot files: the job requires them even with a head (see Step 4), and the KNN baseline uses them |
 | `volve_quick_test.csv` | 1,000 | A stretch of F-9 with at least 200 windows of each class |
 | `volve_validation.csv` | 159,182 | The validation well F-9 |
 | `volve_inference.csv` | 5,089,253 | The 10 test wells, sorted by well then time |
 | `volve_raw_labeled.csv` | 7,404,724 | Every labelled row with `well_id` and `label`: the ground truth for Step 5 |
 
-**Spread the head's training data over many runs.** Each class's rows are cut into pieces of up to 1,000 rows from runs of at least 500 rows, taken round-robin across runs. A head trained on a few long runs learns those runs and scored macro-F1 0.69–0.83 on F-9; the same amount of data spread this way scored 0.90–0.92. See [Results](#4-results).
+**Spread the head's training data over many runs.** Each class's rows are cut into pieces of up to 1,000 rows from runs of at least 500 rows, taken round-robin across runs. Heads trained on a few long runs learned those runs and scored macro-F1 0.69–0.83 on F-9; heads trained on pieces spread this way scored 0.90–0.92. See [Results](#4-results).
 
 ### Step 2: Upload
 
@@ -134,16 +134,22 @@ POST /api/fine-tuning/jobs
 }
 ```
 
-The Omega encoder stays frozen; only a small head on top of its embeddings is trained. The job saves a checkpoint each time its validation score improves, so the highest step is the best. Its id goes to `data/checkpoint_id.txt`.
+The Omega encoder stays frozen; only a small head on top of its embeddings is trained. The job saves a checkpoint each time its validation score improves, so the highest step is the best. Its id goes to `data/checkpoint_id.txt`, which Step 4 uses.
 
-Heads vary by seed, so try a few (`--seed N --tag sN`) and keep the one that scores best on the validation well in Step 4. Seed 2 was the best here. Checkpoints belong to your organization, so you fine-tune your own.
+Heads vary by seed, so train a few and keep the one that scores best on the validation well. Seed 2 was the best here. Checkpoints belong to your organization, so you fine-tune your own.
+
+```bash
+python 3_fine_tune/create_fine_tune_job.py --seed 1 --tag s1                    # saves data/checkpoint_id_s1.txt
+python 4_batch_job/create_machine_state_job.py --input validation --tag s1
+python 5_evaluate/evaluate_results.py --input validation --tag s1
+```
 
 ### Step 4: Classify with the head
 
 ```bash
 python 4_batch_job/create_machine_state_job.py                       # quick test, 1,000 rows of F-9
 python 4_batch_job/create_machine_state_job.py --input validation    # validation well F-9 (~5 min)
-python 4_batch_job/create_machine_state_job.py --input test          # the 10 test wells (~2–3 h)
+python 4_batch_job/create_machine_state_job.py --input test          # the 10 test wells (~2 h)
 ```
 
 The head is attached on `worker.fine_tune_checkpoint`:
@@ -174,9 +180,9 @@ POST /api/batch/jobs
 - `window_size` must match the window the head was trained on; the script reads it from `data/finetune_window.txt`.
 - `worker.n_shots` is required even with a checkpoint; the head ignores it.
 - A job whose checkpoint isn't loaded can still complete, and its output looks the same. The script checks the job's events for `Loading fine-tuned configuration` and stops if it's missing.
-- The output is a CSV of `timestamp,Prediction`, one row per window, where `timestamp` is the window's first row.
+- The output is a CSV of `DATE_TIME,Prediction`, one row per window, where `DATE_TIME` is the window's first row. A long output repeats the header row about every 475K rows ([PLDEV-2973](https://linear.app/archetype-ai/issue/PLDEV-2973)); Step 5 skips those rows.
 
-`--knn` runs the same job without the checkpoint, classifying by a k-nearest-neighbour vote over the n-shot files. It is the baseline the head is measured against.
+`--knn` runs the same job without the checkpoint, classifying by a k-nearest-neighbour vote over the n-shot files. Use it for comparison.
 
 ### Step 5: Evaluate
 
@@ -186,7 +192,7 @@ python 5_evaluate/evaluate_results.py --input test
 python 5_evaluate/evaluate_results.py --input validation --compare    # head vs the KNN baseline
 ```
 
-Window *k* covers input rows *k* to *k* + 63, so each prediction is matched to its rows by position (and its timestamp checked). A window is scored only if all its rows come from one well and carry one label. The script prints accuracy, the confusion matrix, per-class precision, recall and F1, and macro-F1 (the mean of the two F1s, which matters here because only ~20% of rows are drilling).
+At step 1, window *k* covers input rows *k* to *k* + 63, so each prediction is matched to its rows by position (and its timestamp checked). A window is scored only if all its rows come from one well and carry one label. The script prints accuracy, the confusion matrix, per-class precision, recall and F1, and macro-F1 (the mean of the two F1s, which matters here because only ~20% of rows are drilling).
 
 ## 4. Results
 
@@ -198,7 +204,7 @@ Production, `omega_1_5_base`, window 64, step 1.
 |---|---|---:|---:|
 | Seeds 0, 1, 2 | A few long runs | 0.69 / 0.83 / 0.80 | 79.2% (seed 0) |
 | Seeds 0, 1, 2 | **Pieces from many runs, 10K rows per class and well** | 0.90 / 0.90 / **0.92** | 94.7–95.9% |
-| Seeds 0, 1, 2 | Pieces from many runs, 30K rows | 0.82 / 0.91 / 0.85 | 88.9–95.6% |
+| Seeds 0, 1, 2 | Pieces from many runs, 30K rows per class and well | 0.82 / 0.91 / 0.85 | 88.9–95.6% |
 
 The seed-2 head with 10K rows per class and well is the one used below.
 

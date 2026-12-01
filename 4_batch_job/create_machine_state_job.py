@@ -91,7 +91,8 @@ def main() -> None:
         if not any("fine-tuned" in (e.get("message") or "").lower() for e in events):
             sys.exit("The job never logged 'Loading fine-tuned configuration': it ran without the head.")
         print("The job loaded the fine-tuned head.")
-    print(f"Next: python 5_evaluate/evaluate_results.py --input {run}{' --knn' if args.knn else ''}")
+    print(f"Next: python 5_evaluate/evaluate_results.py --input {run}"
+          f"{' --knn' if args.knn else ' --tag ' + args.tag if args.tag else ''}")
 
 
 if __name__ == "__main__":
